@@ -331,9 +331,32 @@ async function finishQueueTransfers(workflowId) {
     !keys.has(job.key) ? [job] : paused.has(job.promptId) ? [{ ...job, transferPending: false }] : []) }));
 }
 
+function trackResumedJob(result, job, workflow, startTime) {
+  if (!result?.prompt_id) return;
+  const execution = app.extensionManager?._p?._s?.get("execution");
+  if (!workflow || typeof execution?.storeJob !== "function") return;
+  try {
+    // Match native queue submission: bind the accepted job to the live workflow
+    // object, not its saved JSON snapshot, so canvas progress/output ownership works.
+    execution.storeJob({
+      id: result.prompt_id,
+      nodes: Object.keys(job.prompt || {}),
+      promptOutput: job.prompt,
+      startTime,
+      submissionAcceptedAt: performance.now(),
+      workflow,
+      mode: workflow.activeMode ?? workflow.initialMode ?? "graph",
+    });
+  } catch (error) {
+    // Submission already succeeded. Never turn a tracking failure into a retry.
+    console.warn("[Elvax Queue] Could not associate resumed job with the open workflow", error);
+  }
+}
+
 async function resumeQueue(view, jobKey = null) {
   if (queueActionInProgress) return;
   const workflowId = app.graph.id;
+  const workflow = app.extensionManager?.workflow?.activeWorkflow;
   queueActionInProgress = true;
   view.actionError = "";
   updateAllQueueControls();
@@ -375,10 +398,12 @@ async function resumeQueue(view, jobKey = null) {
         job = { ...job, submitting: true };
         await changeQueueState((state) => ({ ...state, jobs: state.jobs.map((item) => item.key === job.key ? job : item) }));
         try {
-          await submitQueuePrompt.call(api, 0, {
+          const startTime = performance.now();
+          const result = await submitQueuePrompt.call(api, 0, {
             output: job.prompt,
             workflow: { ...job.workflow, extra: { ...job.workflow?.extra, elvaxQueueJobKey: job.key } },
           }, job.options || {});
+          trackResumedJob(result, job, workflow, startTime);
         } catch (error) {
           if (error?.status >= 400 && error.status < 500) {
             await changeQueueState((state) => ({ ...state, jobs: state.jobs.map((item) => item.key === job.key ? { ...item, submitting: false } : item) }));
