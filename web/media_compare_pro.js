@@ -80,6 +80,18 @@ function install(node) {
   node.properties ||= {};
   node.properties.elvaxMediaComparePro ||= { position: 50, volume: 1, muted: false, loop: true, audioSource: null };
   const state = () => node.properties.elvaxMediaComparePro;
+  const comparisonState = node.widgets?.find(widget => widget.name === "comparison_state");
+  if (comparisonState) {
+    comparisonState.hidden = true;
+    comparisonState.type = "hidden";
+    comparisonState.computeSize = () => [0, -4];
+    comparisonState.serializeValue = () => JSON.stringify({
+      before: state().before, after: state().after,
+      beforeAuto: state().beforeAuto, afterAuto: state().afterAuto,
+      audioSource: state().audioSource, muted: state().muted, volume: state().volume,
+      beforeLabel: state().beforeLabel, afterLabel: state().afterLabel,
+    });
+  }
   const audioOnly = () => [state().before, state().after].some(entry => entry?.media_type === "audio");
   const incompatible = () => Boolean(state().before && state().after && (state().before.media_type === "audio") !== (state().after.media_type === "audio"));
   function migrateAudioDefault() {
@@ -184,7 +196,22 @@ function install(node) {
     .elvax-media-compare-pro .generation-controls input:checked::after {content:"";position:absolute;left:4px;top:1px;width:3px;height:6px;border:solid #17232c;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);}
     .elvax-media-compare-pro .generation-controls input:focus-visible {box-shadow:0 0 0 2px #8bd4ff40;}
     .elvax-media-compare-pro .caption-label {color:#bbb;transition:color .16s ease,text-shadow .16s ease;}
-    .elvax-media-compare-pro .caption-label {flex:0 0 auto;white-space:nowrap;}
+    .elvax-media-compare-pro .caption-field {position:relative;box-sizing:border-box;width:160px;max-width:100%;min-width:0;flex:0 0 160px;}
+    .elvax-media-compare-pro:fullscreen .caption-field {width:clamp(240px,20vw,400px);flex-basis:clamp(240px,20vw,400px);}
+    .elvax-media-compare-pro .caption-label {box-sizing:border-box;width:100%;min-width:0;padding:3px 5px;border:1px solid transparent;border-radius:4px;background:transparent;font:inherit;outline:none;}
+    .elvax-media-compare-pro .caption-field.editable .caption-label {border-color:#ffffff1c;background:#ffffff06;}
+    .elvax-media-compare-pro .caption-field.editable:hover .caption-label,.elvax-media-compare-pro .caption-field.editable:focus-within .caption-label {border-color:#506779;background:#ffffff0a;padding-right:2.45em;}
+    .elvax-media-compare-pro .caption-pencil {position:absolute;right:.55em;top:50%;width:1.27em;height:1.27em;transform:translateY(-50%);color:#8293a0;display:none;cursor:text;}
+    .elvax-media-compare-pro .caption-field.editable .caption-pencil {display:block;}
+    .elvax-media-compare-pro .caption-field.editable:hover .caption-pencil,.elvax-media-compare-pro .caption-field.editable:focus-within .caption-pencil {display:none;}
+    .elvax-media-compare-pro .caption-field.editable .caption-label {padding-right:2.45em;}
+    .elvax-media-compare-pro .caption-reset {position:absolute;right:.27em;top:50%;width:1.82em;height:1.82em;padding:.27em;display:none;transform:translateY(-50%);border:0;border-radius:3px;background:transparent;color:#9fb2c0;font:inherit;cursor:pointer;}
+    .elvax-media-compare-pro .caption-pencil svg,.elvax-media-compare-pro .caption-reset svg {display:block;width:100%;height:100%;}
+    .elvax-media-compare-pro .caption-field.editable:hover .caption-reset,.elvax-media-compare-pro .caption-field.editable:focus-within .caption-reset {display:block;}
+    .elvax-media-compare-pro .caption-reset:hover {color:#e0f1ff;background:#ffffff18;}
+    .elvax-media-compare-pro .caption-label[readonly] {cursor:default;}
+    .elvax-media-compare-pro .caption-after .caption-label[readonly] {text-align:right;}
+    .elvax-media-compare-pro .caption-field.editable .caption-label {text-align:left;}
     .elvax-media-compare-pro .caption-after {grid-area:1 / 3;display:flex;align-items:center;justify-content:flex-end;gap:6px;}
     .elvax-media-compare-pro .caption-label.is-active {color:#00ff78;text-shadow:0 0 8px #00ff7866;}
     .elvax-media-compare-pro .caption-label.audio-source-hover {text-decoration:underline;text-decoration-color:#8bd4ffcc;text-decoration-thickness:1px;text-underline-offset:2px;}
@@ -425,10 +452,42 @@ function install(node) {
   captions.className = "captions";
   captions.style.cssText = "display:grid;flex:0 0 auto;align-items:center;gap:8px;color:#bbb;";
   const labels = ["Before", "After"].map((text) => {
-    const label = document.createElement("div");
+    const label = document.createElement("input");
+    const key = `${text.toLowerCase()}Label`;
+    label.type = "text";
     label.className = "caption-label";
-    label.textContent = text;
+    label.value = state()[key] || text;
+    label.title = `Rename ${text} label`;
+    label.setAttribute("aria-label", label.title);
+    label.addEventListener("pointerdown", event => event.stopPropagation());
+    label.addEventListener("keydown", event => event.stopPropagation());
+    label.addEventListener("input", () => { state()[key] = label.value; node.graph?.setDirtyCanvas(true, true); });
+    label.addEventListener("blur", () => { label.value = label.value.trim() || text; state()[key] = label.value; });
     return label;
+  });
+  const labelFields = labels.map((label, index) => {
+    const field = document.createElement("div");
+    field.className = "caption-field";
+    const reset = document.createElement("button");
+    const pencil = document.createElement("span");
+    pencil.className = "caption-pencil";
+    pencil.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5 2.5 14l2.5-.5 8-8a1.8 1.8 0 0 0-2.5-2.5zM9.5 4l2.5 2.5"/></svg>';
+    pencil.addEventListener("pointerdown", event => { event.preventDefault(); event.stopPropagation(); label.focus(); });
+    const fallback = index ? "After" : "Before";
+    reset.type = "button";
+    reset.className = "caption-reset";
+    reset.title = `Reset to ${fallback}`;
+    reset.setAttribute("aria-label", reset.title);
+    reset.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5V2.5M3 5h2.5M3.4 4.6a5.5 5.5 0 1 1-.6 5.9"/></svg>';
+    reset.addEventListener("pointerdown", event => { event.preventDefault(); event.stopPropagation(); });
+    reset.addEventListener("click", event => {
+      event.stopPropagation();
+      label.value = fallback;
+      state()[index ? "afterLabel" : "beforeLabel"] = fallback;
+      node.graph?.setDirtyCanvas(true, true);
+    });
+    field.append(label, pencil, reset);
+    return field;
   });
   const generationToggle = document.createElement("button");
   generationToggle.type = "button";
@@ -469,7 +528,7 @@ function install(node) {
   generationPanel.append(generationHeader, generationContent);
   const afterGroup = document.createElement("div");
   afterGroup.className = "caption-after";
-  afterGroup.append(labels[1], generationToggle);
+  afterGroup.append(labelFields[1], generationToggle);
   const generationResizer = document.createElement("div");
   generationResizer.className = "generation-resizer";
   generationResizer.tabIndex = 0;
@@ -737,7 +796,7 @@ function install(node) {
     updateGenerationPanel();
     node.graph?.change();
   });
-  captions.append(labels[0], blendControl, afterGroup);
+  captions.append(labelFields[0], blendControl, afterGroup);
   const divider = document.createElement("div");
   divider.setAttribute("aria-hidden", "true");
   divider.tabIndex = -1;
@@ -964,7 +1023,7 @@ function install(node) {
     const right = stage.clientWidth - bounds.x - bounds.width;
     captions.style.setProperty("--caption-left", `${Math.max(0, left)}px`);
     captions.style.setProperty("--caption-right", `${Math.max(0, right)}px`);
-    captions.style.transform = `translateY(${Math.max(0, bounds.y)}px)`;
+    captions.style.transform = `translateY(${state().mode === "side-by-side" ? 0 : Math.max(0, bounds.y)}px)`;
   }
   function position(value, feedback = false) {
     state().position = Math.max(0, Math.min(100, Number(value) || 0));
@@ -1060,8 +1119,18 @@ function install(node) {
       button.setAttribute("aria-label", title);
       modeCells.get(key).title = title;
     }
-    labels[0].style.display = state().before ? "block" : "none";
-    labels[1].style.display = state().after ? "block" : "none";
+    for (const [index, role] of ["before", "after"].entries()) {
+      const editable = mode === "side-by-side";
+      const fallback = index ? "After" : "Before";
+      labelFields[index].classList.toggle("editable", editable);
+      if (!editable && document.activeElement === labels[index]) labels[index].blur();
+      labels[index].readOnly = !editable;
+      labels[index].tabIndex = editable ? 0 : -1;
+      labels[index].title = editable ? `Rename ${fallback} label` : "";
+      if (document.activeElement !== labels[index]) labels[index].value = editable ? (state()[`${role}Label`] || fallback) : fallback;
+    }
+    labelFields[0].style.display = state().before ? "block" : "none";
+    labelFields[1].style.display = state().after ? "block" : "none";
     updateGenerationPanel();
     position(state().position ?? 50, feedback);
     syncCaptionsToVideo();

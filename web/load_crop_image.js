@@ -25,8 +25,9 @@ function normalizedRect(x1, y1, x2, y2) {
   };
 }
 
-function clampCrop(crop, width, height) {
+function clampCrop(crop, width, height, outpaint = false) {
   if (!crop || crop.width <= 0 || crop.height <= 0) return null;
+  if (outpaint) return { x: Math.trunc(crop.x), y: Math.trunc(crop.y), width: Math.max(1, Math.trunc(crop.width)), height: Math.max(1, Math.trunc(crop.height)) };
   const x = clamp(Math.trunc(crop.x), 0, width - 1);
   const y = clamp(Math.trunc(crop.y), 0, height - 1);
   return {
@@ -56,6 +57,8 @@ function rotateCrop(crop, imageHeight) {
 }
 
 function drawImageView(context, source, view, width, height, rotation, imageWidth, imageHeight) {
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, width, height);
   if (!rotation) {
     context.drawImage(source, view.x, view.y, view.width, view.height, 0, 0, width, height);
     return;
@@ -96,6 +99,8 @@ function installCropUI(node) {
   const uploadWidget = node.widgets?.find((widget) => widget.name === "upload");
   const rotationWidget = node.widgets?.find((widget) => widget.name === "rotation");
   const scaleWidget = node.widgets?.find((widget) => widget.name === "scale_image");
+  const outpaintWidget = node.widgets?.find(widget => widget.name === "outpaint");
+  const isOutpaint = () => !!outpaintWidget?.value;
   const megapixelsWidget = node.widgets?.find((widget) => widget.name === "megapixels");
   const cropWidgets = Object.fromEntries(
     CROP_WIDGETS.map((name) => [name, node.widgets?.find((widget) => widget.name === name)]),
@@ -250,9 +255,13 @@ function installCropUI(node) {
     rotationWidget.callback?.(rotation, app.canvas, node);
   }
 
+  function cropWorkspace(crop) {
+    return crop ? { ...crop } : { x: 0, y: 0, width: imageWidth, height: imageHeight };
+  }
+
   function updateButtons() {
     const view = viewRect || { x: 0, y: 0, width: imageWidth, height: imageHeight };
-    let dimensions = selection && selection.width >= 1 && selection.height >= 1 ? selection : view;
+    let dimensions = selection && selection.width >= 1 && selection.height >= 1 ? selection : appliedCrop || { width: imageWidth, height: imageHeight };
     if (scaleWidget.value && dimensions.width > 0 && dimensions.height > 0) {
       dimensions = scaledDimensions(dimensions.width, dimensions.height, megapixelsWidget.value);
     }
@@ -264,7 +273,7 @@ function installCropUI(node) {
       && selection.x + selection.width >= view.width
       && selection.y + selection.height >= view.height;
     cropButton.disabled = !selection || selection.width < 1 || selection.height < 1
-      || isFullView;
+      || (isFullView && !isOutpaint());
     restoreButton.disabled = !appliedCrop && !rotation;
     rotateButton.disabled = !source || !imageWidth || !imageHeight;
     styleButton(cropButton);
@@ -395,11 +404,11 @@ function installCropUI(node) {
   }
 
   function pointFromEvent(event) {
-    const bounds = interaction.getBoundingClientRect();
-    const view = viewRect || { width: imageWidth, height: imageHeight };
+    const bounds = drag?.bounds || interaction.getBoundingClientRect();
+    const view = drag?.view || viewRect || { width: imageWidth, height: imageHeight };
     return {
-      x: clamp((event.clientX - bounds.left) / bounds.width * view.width, 0, view.width),
-      y: clamp((event.clientY - bounds.top) / bounds.height * view.height, 0, view.height),
+      x: isOutpaint() ? (event.clientX - bounds.left) / bounds.width * view.width : clamp((event.clientX - bounds.left) / bounds.width * view.width, 0, view.width),
+      y: isOutpaint() ? (event.clientY - bounds.top) / bounds.height * view.height : clamp((event.clientY - bounds.top) / bounds.height * view.height, 0, view.height),
     };
   }
 
@@ -641,7 +650,8 @@ function installCropUI(node) {
     event.stopPropagation();
     const point = pointFromEvent(event);
     const mode = hitTest(point);
-    drag = { mode, start: point, original: selection && { ...selection }, pointerId: event.pointerId };
+    drag = { mode, start: point, original: selection && { ...selection }, pointerId: event.pointerId,
+      view: { ...viewRect }, bounds: interaction.getBoundingClientRect() };
     if (mode === "draw") selection = { x: point.x, y: point.y, width: 0, height: 0 };
     interaction.setPointerCapture(event.pointerId);
     draw();
@@ -665,8 +675,8 @@ function installCropUI(node) {
       const original = drag.original;
       selection = {
         ...original,
-        x: clamp(original.x + dx, 0, viewRect.width - original.width),
-        y: clamp(original.y + dy, 0, viewRect.height - original.height),
+        x: isOutpaint() ? original.x + dx : clamp(original.x + dx, 0, viewRect.width - original.width),
+        y: isOutpaint() ? original.y + dy : clamp(original.y + dy, 0, viewRect.height - original.height),
       };
     } else {
       const original = drag.original;
@@ -674,11 +684,24 @@ function installCropUI(node) {
       let top = original.y;
       let right = original.x + original.width;
       let bottom = original.y + original.height;
-      if (drag.mode.includes("w")) left = clamp(original.x + dx, 0, right - 1);
-      if (drag.mode.includes("e")) right = clamp(original.x + original.width + dx, left + 1, viewRect.width);
-      if (drag.mode.includes("n")) top = clamp(original.y + dy, 0, bottom - 1);
-      if (drag.mode.includes("s")) bottom = clamp(original.y + original.height + dy, top + 1, viewRect.height);
+      if (drag.mode.includes("w")) left = clamp(original.x + dx, isOutpaint() ? -Infinity : 0, right - 1);
+      if (drag.mode.includes("e")) right = clamp(original.x + original.width + dx, left + 1, isOutpaint() ? Infinity : viewRect.width);
+      if (drag.mode.includes("n")) top = clamp(original.y + dy, isOutpaint() ? -Infinity : 0, bottom - 1);
+      if (drag.mode.includes("s")) bottom = clamp(original.y + original.height + dy, top + 1, isOutpaint() ? Infinity : viewRect.height);
       selection = { x: left, y: top, width: right - left, height: bottom - top };
+    }
+    if (isOutpaint() && selection) {
+      const base = drag.view;
+      const worldX = base.x + selection.x;
+      const worldY = base.y + selection.y;
+      const x = Math.min(base.x, worldX);
+      const y = Math.min(base.y, worldY);
+      const right = Math.max(base.x + base.width, worldX + selection.width);
+      const bottom = Math.max(base.y + base.height, worldY + selection.height);
+      viewRect = { x, y, width: right - x, height: bottom - y };
+      selection.x = worldX - x;
+      selection.y = worldY - y;
+      resizeCanvas();
     }
     interaction.style.cursor = cursors[drag.mode] || "crosshair";
     draw();
@@ -711,7 +734,7 @@ function installCropUI(node) {
       width: Math.round(selection.width),
       height: Math.round(selection.height),
     };
-    viewRect = { ...appliedCrop };
+    viewRect = cropWorkspace(appliedCrop);
     selection = null;
     setCropWidgets(appliedCrop);
     resizeCanvas();
@@ -724,7 +747,7 @@ function installCropUI(node) {
     if (rotation % 180) [imageWidth, imageHeight] = [imageHeight, imageWidth];
     setRotation(0);
     appliedCrop = null;
-    viewRect = { x: 0, y: 0, width: imageWidth, height: imageHeight };
+    viewRect = cropWorkspace(null);
     selection = null;
     setCropWidgets(null);
     resizeCanvas();
@@ -737,7 +760,7 @@ function installCropUI(node) {
     appliedCrop = rotateCrop(appliedCrop, imageHeight);
     [imageWidth, imageHeight] = [imageHeight, imageWidth];
     setRotation(rotation + 90);
-    viewRect = appliedCrop ? { ...appliedCrop } : { x: 0, y: 0, width: imageWidth, height: imageHeight };
+    viewRect = cropWorkspace(appliedCrop);
     setCropWidgets(appliedCrop);
     resizeCanvas();
     node.graph?.setDirtyCanvas(true, true);
@@ -770,12 +793,12 @@ function installCropUI(node) {
     const isCurrent = () => source === media && imageWidget.value === value;
     const applyRestoredCrop = () => {
       if (rotation % 180) [imageWidth, imageHeight] = [imageHeight, imageWidth];
-      const crop = clampCrop(appliedCrop, imageWidth, imageHeight);
+      const crop = clampCrop(appliedCrop, imageWidth, imageHeight, isOutpaint());
       if (crop && Object.keys(crop).some((key) => crop[key] !== appliedCrop[key])) {
         setCropWidgets(crop);
       }
       appliedCrop = crop;
-      viewRect = crop ? { ...crop } : { x: 0, y: 0, width: imageWidth, height: imageHeight };
+      viewRect = cropWorkspace(crop);
     };
     if (isVideo) {
       media.muted = true;
@@ -857,6 +880,16 @@ function installCropUI(node) {
     widget.callback = function (...args) {
       const result = originalCallback?.apply(this, args);
       updateScaleControls();
+      return result;
+    };
+  }
+
+  if (outpaintWidget) {
+    const callback = outpaintWidget.callback;
+    outpaintWidget.callback = function (...args) {
+      const result = callback?.apply(this, args);
+      cancelSelection();
+      loadPreview(false);
       return result;
     };
   }

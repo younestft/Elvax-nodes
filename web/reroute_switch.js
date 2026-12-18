@@ -108,6 +108,11 @@ export function isActiveRoute(prompt, link) {
     const source = prompt[link[0]];
     if (visited.has(source)) return false;
     visited.add(source);
+    if (source?.class_type === "ElvaxReverseSwitch") {
+      if (link[1] !== Number(source.inputs.active_output) - 1) return false;
+      link = source.inputs.value;
+      continue;
+    }
     if (source?.class_type === CIRCUIT_SWITCH) {
       if (source.inputs.closed !== true) return false;
       link = source.inputs.value;
@@ -234,7 +239,12 @@ app.registerExtension({
       const source = link && this.graph?.getNodeById(link.origin_id);
       const inactiveCircuit = source?.comfyClass === CIRCUIT_SWITCH && source.widgets?.find((widget) => widget.name === "closed")?.value === false;
       const inactiveRoute = source?.comfyClass === REROUTE_SWITCH && link.origin_slot !== selectedOutput(source);
-      if (inactiveCircuit || inactiveRoute) {
+      const inactiveReverse = source?.comfyClass === "ElvaxReverseSwitch" && link.origin_slot !==
+        Number(source.widgets?.find(widget => widget.name === "active_output")?.value) - 1;
+      const target = link && this.graph?.getNodeById(link.target_id);
+      const inactiveInput = target?.comfyClass === "ElvaxSwitch" &&
+        target.inputs?.[link.target_slot]?.name !== `input_${target.widgets?.find(widget => widget.name === "active_input")?.value}`;
+      if (inactiveCircuit || inactiveRoute || inactiveReverse || inactiveInput) {
         args[5] = 0;
         args[6] = "#4c4e52";
       }

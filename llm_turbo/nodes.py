@@ -26,6 +26,7 @@ from .model_registry import (
     NO_MMPROJ,
     NO_MTP_MODEL,
     gguf_paths,
+    model_file_signature,
     full_mtp_model_path,
     full_mmproj_path,
     full_model_path,
@@ -64,7 +65,11 @@ def _load_inference_presets(path):
             logger.warning("[LLM Turbo] Skipping invalid or duplicate inference preset: %r. Check %s.", name, path)
             continue
         names.add(name)
-        presets.append({"name": name, "values": {key: values[key] for key in settings}})
+        reasoning = values.get("reasoning", "off")
+        if reasoning not in ("auto", "on", "off"):
+            logger.warning("[LLM Turbo] Skipping preset with invalid reasoning: %r", name)
+            continue
+        presets.append({"name": name, "values": {**{key: values[key] for key in settings}, "reasoning": reasoning}})
     return {"presets": presets}
 
 
@@ -133,12 +138,12 @@ class LLMTurbo(io.ComfyNode):
                 io.Float.Input("min_p", socketless=True, default=0.05, min=0.0, max=1.0, step=0.01),
                 io.Float.Input("repeat_penalty", socketless=True, default=1.0, min=0.0, max=3.0, step=0.01),
                 io.Float.Input("presence_penalty", socketless=True, default=0.0, step=0.01),
+                io.Combo.Input("reasoning", socketless=True, options=["auto", "on", "off"], default="off"),
                 io.Int.Input(
                     "context_window_size", socketless=True, default=8192, min=512, max=1048576,
                     step=512,
                     tooltip="Context window size in tokens. Larger values use more memory."),
                 io.Int.Input("max_tokens", socketless=True, default=2048, min=1, max=32768),
-                io.Combo.Input("reasoning", socketless=True, options=["auto", "on", "off"], default="off"),
                 io.Autogrow.Input(
                     "images", optional=True, template=images,
                     tooltip="(needs GGUF model with vision support like Qwen or Gemma)"),
@@ -185,7 +190,7 @@ class LLMTurbo(io.ComfyNode):
         mtp = full_mtp_model_path(mtp_model, models)
         if mtp is not None:
             paths.append(mtp)
-        signature = tuple((str(path), path.stat().st_mtime_ns, path.stat().st_size) for path in paths)
+        signature = tuple(model_file_signature(path) for path in paths)
         if gpu_backend == "Custom":
             return signature, _binary_signature(resolve_binary("Custom", custom_build, server=not auto_unload))
         return signature

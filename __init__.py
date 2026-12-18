@@ -1,5 +1,6 @@
 from .nodes.h3_extension_sampler import H3ExtensionSampler
 from .nodes.h3_latent_sharpen import H3LatentOperationSharpen
+from .nodes.minimax_h3_image_edit import MiniMaxH3ImageEdit
 from .nodes.h3_reference_samplers import (
     H3ChainSettings,
     H3ReferenceInputs,
@@ -19,9 +20,13 @@ from .nodes.json_prompt_splitter import JSONPromptSplitter
 from .nodes.media_compare_pro import MediaComparePro
 from .nodes.reroute_switch import RerouteSwitch
 from .nodes.circuit_switch import CircuitSwitch
+from .nodes.switch import Switch, ReverseSwitch
 
 
 NODE_CLASS_MAPPINGS = {
+    "ElvaxSwitch": Switch,
+    "ElvaxReverseSwitch": ReverseSwitch,
+    "ElvaxMiniMaxH3ImageEdit": MiniMaxH3ImageEdit,
     "ElvaxH3PrepareReferences": H3PrepareReferences,
     "ElvaxH3ExtensionSampler": H3ExtensionSampler,
     "ElvaxH3LatentOperationSharpen": H3LatentOperationSharpen,
@@ -46,6 +51,9 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "ElvaxSwitch": "Switch",
+    "ElvaxReverseSwitch": "Reverse Switch",
+    "ElvaxMiniMaxH3ImageEdit": "MiniMax H3 Image Edit",
     "ElvaxH3ExtensionSampler": "H3 Custom Extension Sampler",
     "ElvaxH3LatentOperationSharpen": "H3 Latent Operation Sharpen",
     "ElvaxH3ReferenceInputs": "H3 References",

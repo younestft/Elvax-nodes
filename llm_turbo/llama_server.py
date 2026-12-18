@@ -17,6 +17,7 @@ from pathlib import Path
 import comfy.model_management
 
 from .llama_cli import _stop_process
+from .model_registry import model_file_signature
 from .process_job import attach_job, close_job
 from .llama_binary import binary_environment, clear_binary_cache, _binary_signature
 
@@ -103,7 +104,7 @@ class ManagedServer:
         load_args = [value for key, value in flags.items() if key not in excluded for value in (key, value)]
         load_args += ["--jinja", "--reasoning-format", "deepseek", "--parallel", "1"]
         files = [command[0]] + [flags[k] for k in ("-m", "--mmproj", "--model-draft") if k in flags]
-        key = (tuple(load_args), tuple((p, Path(p).stat().st_mtime_ns, Path(p).stat().st_size) for p in files), _binary_signature(Path(command[0])))
+        key = (tuple(load_args), tuple(model_file_signature(Path(p)) for p in files), _binary_signature(Path(command[0])))
         with self.lock:
             deadline = time.monotonic() + timeout_seconds
             try:

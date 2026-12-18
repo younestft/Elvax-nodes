@@ -1,7 +1,17 @@
 import { app } from "/scripts/app.js";
 
-const settings = ["temperature", "top_k", "top_p", "min_p", "repeat_penalty", "presence_penalty"];
+const settings = ["temperature", "top_k", "top_p", "min_p", "repeat_penalty", "presence_penalty", "reasoning"];
 let presets = [];
+
+function moveSavedReasoning(node) {
+  const values = node.widgets_values;
+  if (![22, 23, 24].includes(values?.length)) return;
+  const index = values.length - 7;
+  const [reasoning] = values.splice(index, 1);
+  values.splice(index - 2, 0, reasoning);
+  node.properties ??= {};
+  node.properties.elvax_llm_widget_order = 4;
+}
 
 app.registerExtension({
   name: "Elvax.LLMTurbo",
@@ -22,7 +32,8 @@ app.registerExtension({
     for (const node of graph.nodes ?? []) {
       if (node.type !== "ElvaxLLMTurbo") continue;
       const order = node.properties?.elvax_llm_widget_order ?? 0;
-      if (order >= 3) continue;
+      if (order >= 4) continue;
+      if (order === 3) { moveSavedReasoning(node); continue; }
       if (order === 0) {
         if ([18, 19].includes(node.widgets_values?.length) && typeof node.widgets_values.at(-1) === "number") {
           node.widgets_values.splice(node.widgets_values.length - 1, 0, "Auto", "No custom builds found");
@@ -51,10 +62,42 @@ app.registerExtension({
       values.splice(6 + controlCount, 0, false);
       node.properties ??= {};
       node.properties.elvax_llm_widget_order = 3;
+      moveSavedReasoning(node);
     }
   },
   nodeCreated(node) {
     if (node.comfyClass !== "ElvaxLLMTurbo") return;
+    let mediaCleanup;
+    const cleanMediaSlots = () => {
+      clearTimeout(mediaCleanup);
+      mediaCleanup = setTimeout(() => {
+        if (!node.graph) return;
+        for (const [group, prefix] of [["images", "image_"], ["audios", "audio_"]]) {
+          const expanded = node.inputs.some(input => input.name.startsWith(`${group}.${prefix}`));
+          const index = node.inputs.findIndex(input => input.name === group && input.link == null);
+          if (expanded && index !== -1) node.removeInput(index);
+        }
+        node.graph.setDirtyCanvas(true, true);
+      }, 100);
+    };
+    const configureMedia = node.onConfigure;
+    node.onConfigure = function (...args) {
+      const result = configureMedia?.apply(this, args);
+      cleanMediaSlots();
+      return result;
+    };
+    const connectMedia = node.onConnectionsChange;
+    node.onConnectionsChange = function (...args) {
+      const result = connectMedia?.apply(this, args);
+      cleanMediaSlots();
+      return result;
+    };
+    const removeMedia = node.onRemoved;
+    node.onRemoved = function (...args) {
+      clearTimeout(mediaCleanup);
+      return removeMedia?.apply(this, args);
+    };
+    cleanMediaSlots();
     const computeSize = node.computeSize;
     node.computeSize = function (...args) {
       const size = computeSize.apply(this, args);
@@ -75,6 +118,8 @@ app.registerExtension({
         const definition = presets.find(item => item.name === value);
         if (definition?.values) {
           sampling.forEach((widget, index) => { widget.value = definition.values[settings[index]]; });
+        } else if (value === "Custom") {
+          sampling[settings.indexOf("reasoning")].value = "off";
         }
         node.graph?.setDirtyCanvas(true, true);
       };
@@ -94,7 +139,7 @@ app.registerExtension({
         return result;
       };
     }
-    const penalty = node.widgets?.find(widget => widget.name === "presence_penalty");
+    const penalty = node.widgets?.find(widget => widget.name === "reasoning");
     if (penalty) {
       const computeSize = penalty.computeSize;
       penalty.computeSize = function (width) {
@@ -170,7 +215,7 @@ app.registerExtension({
     node.onSerialize = function (data) {
       const result = serialize?.apply(this, arguments);
       data.properties ??= {};
-      data.properties.elvax_llm_widget_order = 3;
+      data.properties.elvax_llm_widget_order = 4;
       return result;
     };
     const backend = node.widgets?.find(widget => widget.name === "gpu_backend");

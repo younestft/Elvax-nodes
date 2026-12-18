@@ -14,6 +14,7 @@ import tarfile
 import time
 import urllib.request
 import zipfile
+import psutil
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,7 +23,7 @@ import comfy.model_management
 import torch
 
 
-LLAMA_CPP_RELEASE_TAG = "b11960"
+LLAMA_CPP_RELEASE_TAG = "b13417"
 RELEASE_API_URL = f"https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{LLAMA_CPP_RELEASE_TAG}"
 PACKAGE_ROOT = Path(__file__).resolve().parent
 VENDOR_ROOT = PACKAGE_ROOT / "vendor" / "llama.cpp"
@@ -34,6 +35,32 @@ _RESOLVED_BUILDS = {}
 
 def clear_binary_cache():
     _RESOLVED_BUILDS.clear()
+
+
+def cleanup_old_builds():
+    root = VENDOR_ROOT.resolve()
+    if not root.is_dir():
+        return
+    current = int(LLAMA_CPP_RELEASE_TAG[1:])
+    old = [path for path in root.iterdir() if re.fullmatch(r"b\d+", path.name)
+           and int(path.name[1:]) < current and path.is_dir() and not path.is_symlink()
+           and path.resolve().parent == root]
+    if not old:
+        return
+    running = []
+    for process in psutil.process_iter(["name", "exe"]):
+        if (process.info["name"] or "").lower().startswith(("llama-cli", "llama-server")):
+            if not process.info["exe"]:
+                return
+            running.append(Path(process.info["exe"]).resolve())
+    for path in old:
+        if any(executable.is_relative_to(path.resolve()) for executable in running):
+            continue
+        try:
+            shutil.rmtree(path)
+            print(f"[LLM Turbo] Removed old llama.cpp build: {path.name}")
+        except OSError as exc:
+            print(f"[LLM Turbo] Could not remove {path.name}; cleanup will retry on the next run: {exc}")
 
 
 def _binary_signature(executable):
@@ -126,6 +153,7 @@ def resolve_binary(backend=None, custom_build=NO_CUSTOM_BUILD, server=False):
         executable, signature = cached
         try:
             if _binary_signature(executable) == signature:
+                cleanup_old_builds()
                 return executable
         except OSError:
             pass
@@ -146,6 +174,7 @@ def resolve_binary(backend=None, custom_build=NO_CUSTOM_BUILD, server=False):
     if not executable.is_file():
         raise RuntimeError(f"This llama.cpp package does not contain {name}.")
     _verify_gpu(executable, backend)
+    cleanup_old_builds()
     print(f"[LLM Turbo] Backend: {backend}, llama.cpp {LLAMA_CPP_RELEASE_TAG}, executable: {executable}")
     return _remember_build(key, executable)
 
@@ -194,7 +223,7 @@ def _platform_spec(backend=None) -> PlatformSpec:
             return PlatformSpec(f"win-{arch}-{backend.lower()}", "llama-cli.exe",
                                 (f"llama-*-bin-win-{token}-{arch}.zip",), ("llama-cli.exe", "llama-server.exe"))
     if system == "linux" and arch and backend == "CUDA":
-        version = "12.8" if arch == "x64" else "13.4"
+        version = "12.8" if arch == "x64" else "13.5"
         return PlatformSpec(f"linux-{arch}-cuda{version}", "llama-cli",
                             (f"llama-*-bin-ubuntu-cuda-{version}-{arch}.tar.gz",
                              f"cudart-llama-*-bin-ubuntu-cuda-{version}-{arch}.tar.gz"),

@@ -3,6 +3,8 @@ from __future__ import annotations
 # Adapted from KingManiya/ComfyUI-LLM-text-processor (GPL-3.0).
 # Modified for Elvax LLM Turbo on 2026-09-24.
 
+import os
+import re
 from pathlib import Path
 
 import folder_paths
@@ -42,23 +44,55 @@ def gguf_paths() -> dict[str, Path]:
     for source, root in _model_roots():
         if not root.is_dir():
             continue
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix.lower() != ".gguf":
-                continue
-            resolved = path.resolve()
-            if resolved in seen_files:
-                continue
-            seen_files.add(resolved)
-            name = f"{source}/{path.relative_to(root).as_posix()}"
-            if name in found:
-                name = f"{name} [{root}]"
-            found[name] = resolved
+        for directory, directories, filenames in os.walk(root):
+            directories.sort()
+            for filename in sorted(filenames):
+                if not filename.lower().endswith(".gguf"):
+                    continue
+                path = Path(directory) / filename
+                resolved = path.resolve()
+                if resolved in seen_files or not resolved.is_file():
+                    continue
+                seen_files.add(resolved)
+                name = f"{source}/{path.relative_to(root).as_posix()}"
+                if name in found:
+                    name = f"{name} [{root}]"
+                found[name] = resolved
     return found
+
+
+_SPLIT_GGUF = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
+
+
+def model_file_signature(path: Path):
+    """Track every part of a split GGUF, including missing parts."""
+    path = Path(path)
+    match = _SPLIT_GGUF.fullmatch(path.name)
+    paths = [path]
+    if match:
+        prefix, _, total, suffix = match.groups()
+        paths = [path.with_name(f"{prefix}-{index:05d}-of-{total}{suffix}")
+                 for index in range(1, int(total) + 1)]
+    signature = []
+    for part in paths:
+        try:
+            stat = part.stat()
+            signature.append((str(part), stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            signature.append((str(part), None, None))
+    return tuple(signature)
+
+
+def _main_model(name: str) -> bool:
+    filename = Path(name).name.lower()
+    split = _SPLIT_GGUF.fullmatch(filename)
+    return (not any(marker in filename for marker in ("mmproj", "mtp", "assistant"))
+            and (split is None or int(split.group(2)) == 1))
 
 
 def model_options(models=None) -> list[str]:
     models = gguf_paths() if models is None else models
-    models = [name for name in models if "mmproj" not in Path(name).name.lower()]
+    models = [name for name, path in models.items() if _main_model(str(path))]
     return sorted(models, key=str.casefold) or [NO_MODELS_FOUND]
 
 

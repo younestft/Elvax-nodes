@@ -244,7 +244,10 @@ def run_llama_cli(
     cleanup_paths: tuple[Path | None, ...] = (),
 ) -> tuple[str, str, str]:
     process = None
+    prompt_text = None
     try:
+        if "-f" in command:
+            prompt_text = Path(command[command.index("-f") + 1]).read_text(encoding="utf-8")
         process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
@@ -284,7 +287,7 @@ def run_llama_cli(
         raise RuntimeError(
             f"llama.cpp inference failed with exit code {result.returncode}:\n{stderr}"
         )
-    response, reasoning, perf = _parse_response(result.stdout)
+    response, reasoning, perf = _parse_response(result.stdout, prompt_text)
     if not perf:
         match = PERF_RE.search(result.stderr)
         perf = match.group(0) if match else ""
@@ -348,13 +351,19 @@ def _communicate_with_interrupt(process: subprocess.Popen, timeout_seconds: int)
             continue
 
 
-def _parse_response(text: str) -> tuple[str, str, str]:
+def _parse_response(text: str, prompt_text: str | None = None) -> tuple[str, str, str]:
     text = str(text or "")
     text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]", "", text)
     text = re.sub(r"[^\n]\x08", "", text)
     text = re.sub(r"(?m)^[ \t]*[\u2800-\u28ff]+[ \t]*\r?$\n?", "", text)
-    if PROMPT_ECHO_END in text:
-        text = text.split(PROMPT_ECHO_END, 1)[1]
+    # Match llama-cli's actual user-turn echo, not a phrase in the answer.
+    if prompt_text is not None:
+        encoded = prompt_text.encode("utf-8")
+        preview = encoded[:500].decode("utf-8", errors="replace")
+        suffix = " " + PROMPT_ECHO_END if len(encoded) > 500 else ""
+        echo = re.search(r"(?:^|\n)> " + re.escape(preview + suffix) + r"\r?\n", text)
+        if echo:
+            text = text[echo.end():]
 
     perf_match = PERF_RE.search(text)
     perf = perf_match.group(0).strip() if perf_match else ""

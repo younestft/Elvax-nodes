@@ -5,13 +5,21 @@ import re
 from pathlib import Path
 import uuid
 import threading
+import heapq
+import queue
+from fractions import Fraction
 
 import av
+import numpy as np
 from aiohttp import web
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import folder_paths
 from comfy_api.latest import InputImpl, io, ui
 import torch
+import torch.nn.functional as F
+import comfy.model_management
+import comfy.utils
+from comfy_execution.graph_utils import ExecutionBlocker
 from server import PromptServer
 
 
@@ -340,6 +348,233 @@ def source_media_path(entry):
     return path
 
 
+def comparison_header(widths, height, settings):
+    bar = max(36, round(height * .065))
+    bar += bar % 2
+    canvas = Image.new("RGB", (sum(widths), bar), (20, 20, 20))
+    try:
+        font = ImageFont.truetype("arialbd.ttf", max(16, round(bar * .55)))
+    except OSError:
+        try:
+            font = ImageFont.truetype("DejaVuSans-Bold.ttf", max(16, round(bar * .55)))
+        except OSError:
+            font = ImageFont.load_default()
+    for x, width, key, default in ((0, widths[0], "beforeLabel", "Before"), (widths[0], widths[1], "afterLabel", "After")):
+        label = str(settings.get(key) or default).strip() or default
+        label_image = Image.new("RGB", (width, bar), (20, 20, 20))
+        ImageDraw.Draw(label_image).text((max(12, round(bar * .4)), bar // 2), label, fill="white", font=font, anchor="lm")
+        canvas.paste(label_image, (x, 0))
+    ImageDraw.Draw(canvas).line((widths[0], 0, widths[0], bar - 1), fill=(65, 65, 65), width=max(1, round(bar / 40)))
+    return canvas
+
+
+def comparison_media(before, after, settings, node_id=None):
+    if not isinstance(before, torch.Tensor) or not isinstance(after, torch.Tensor):
+        return comparison_video_stream(before, after, settings, node_id)
+    height = max(before.shape[1], after.shape[1])
+    height += height % 2
+    widths = [max(2, round(image.shape[2] * height / image.shape[1] / 2) * 2) for image in (before, after)]
+    header = torch.from_numpy(np.asarray(comparison_header(widths, height, settings)).copy()).float().div_(255).unsqueeze(0)
+    sides = []
+    for image, width in zip((before, after), widths):
+        image = image[:, :, :, :3].to(device="cpu", dtype=torch.float32).movedim(-1, 1)
+        if tuple(image.shape[-2:]) != (height, width):
+            image = F.interpolate(image, size=(height, width), mode="bilinear", align_corners=False)
+        sides.append(image.movedim(1, -1))
+    return torch.cat((header, torch.cat(sides, dim=2)), dim=1)
+
+
+def comparison_video_stream(before, after, settings, node_id):
+    sources = []
+    containers = []
+    output_path = None
+    try:
+        for value in (before, after):
+            if isinstance(value, torch.Tensor):
+                sources.append({"image": value[0, :, :, :3].to(device="cpu", dtype=torch.float32), "rate": None})
+                continue
+            if isinstance(value, dict):
+                raise ValueError("The comparison video requires video or image inputs.")
+            source = value.get_stream_source()
+            container = av.open(source)
+            containers.append(container)
+            stream = container.streams.video[0]
+            frame_count = stream.frames
+            if not frame_count:
+                with av.open(value.get_stream_source()) as counter:
+                    frame_count = 0
+                    for _ in counter.decode(video=0):
+                        comfy.model_management.throw_exception_if_processing_interrupted()
+                        frame_count += 1
+            if not frame_count:
+                raise ValueError("The comparison video has no frames.")
+            width, source_height = value.get_dimensions()
+            sources.append({"container": container, "stream": stream, "iterator": iter(container.decode(stream)),
+                            "rate": Fraction(value.get_frame_rate()), "count": frame_count,
+                            "width": width, "height": source_height, "index": -1})
+        fps = next(source["rate"] for source in sources if source["rate"])
+        duration = max(Fraction(source["count"], 1) / source["rate"] for source in sources if source["rate"])
+        count = max(1, round(duration * fps))
+        height = max(source["image"].shape[0] if "image" in source else source["height"] for source in sources)
+        height += height % 2
+        widths = []
+        for source in sources:
+            h, w = source["image"].shape[:2] if "image" in source else (source["height"], source["width"])
+            widths.append(max(2, round(w * height / h / 2) * 2))
+        header = comparison_header(widths, height, settings)
+        bar = header.height
+        header = np.asarray(header, dtype=np.uint8)
+        directory = Path(folder_paths.get_temp_directory()) / CAPTURE_SUBFOLDER
+        directory.mkdir(parents=True, exist_ok=True)
+        output_path = directory / f"{uuid.uuid4().hex}.mkv"
+        progress = comfy.utils.ProgressBar(count, node_id=node_id)
+        with av.open(str(output_path), "w") as output:
+            video = output.add_stream("libx264", rate=fps)
+            video.width, video.height, video.pix_fmt = sum(widths), height + bar, "yuv420p"
+            video.options = {"crf": "18", "preset": "ultrafast"}
+            video.codec_context.max_b_frames = 0
+            ready = queue.Queue(maxsize=2)
+            free = queue.Queue(maxsize=3)
+            stopped = threading.Event()
+            for _ in range(3):
+                pixels = np.empty((height + bar, sum(widths), 3), dtype=np.uint8)
+                pixels[:bar] = header
+                free.put(pixels)
+
+            def produce():
+                try:
+                    for index in range(count):
+                        if stopped.is_set():
+                            return
+                        comfy.model_management.throw_exception_if_processing_interrupted()
+                        while not stopped.is_set():
+                            try:
+                                pixels = free.get(timeout=.1)
+                                break
+                            except queue.Empty:
+                                continue
+                        else:
+                            return
+                        x = 0
+                        for source, width in zip(sources, widths):
+                            target = min(source["count"] - 1, int(Fraction(index, 1) * source["rate"] / fps)) if source["rate"] else 0
+                            if source.get("cached_index") != target:
+                                if source["rate"]:
+                                    while source["index"] < target:
+                                        frame = next(source["iterator"], None)
+                                        if frame is None:
+                                            break
+                                        source["index"] += 1
+                                        image = frame.to_ndarray(format="rgb24")
+                                        if frame.rotation:
+                                            image = np.rot90(image, k=int(round(frame.rotation // 90)) % 4, axes=(0, 1))
+                                        source["image"] = image
+                                else:
+                                    source["image"] = source["image"].clamp(0, 1).mul(255).round().to(torch.uint8).numpy()
+                                image = source["image"]
+                                if image.shape[:2] != (height, width):
+                                    image = np.asarray(Image.fromarray(image).resize((width, height), Image.Resampling.BILINEAR))
+                                source["resized"] = image
+                                source["cached_index"] = target
+                            pixels[bar:, x:x + width] = source["resized"]
+                            x += width
+                        while not stopped.is_set():
+                            try:
+                                ready.put((index, pixels, None), timeout=.1)
+                                break
+                            except queue.Full:
+                                continue
+                except BaseException as error:
+                    while not stopped.is_set():
+                        try:
+                            ready.put((None, None, error), timeout=.1)
+                            break
+                        except queue.Full:
+                            continue
+
+            producer = threading.Thread(target=produce, name="media-compare-frames")
+            producer.start()
+            try:
+                for _ in range(count):
+                    while True:
+                        comfy.model_management.throw_exception_if_processing_interrupted()
+                        try:
+                            index, pixels, error = ready.get(timeout=.1)
+                            break
+                        except queue.Empty:
+                            continue
+                    if error is not None:
+                        raise error
+                    frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+                    for packet in video.encode(frame):
+                        output.mux(packet)
+                    free.put(pixels)
+                    progress.update_absolute(index + 1)
+                for packet in video.encode():
+                    output.mux(packet)
+            finally:
+                stopped.set()
+                producer.join()
+        volume = max(0.0, min(1.0, float(settings.get("volume", 1))))
+        audio_value = after if settings.get("audioSource") == "after" else before
+        if not settings.get("muted") and volume and not isinstance(audio_value, torch.Tensor):
+            mixed_path = directory / f"{uuid.uuid4().hex}.mkv"
+            try:
+                with av.open(audio_value.get_stream_source()) as audio_input:
+                    if audio_input.streams.audio:
+                        with av.open(str(output_path)) as video_input, av.open(str(mixed_path), "w") as mixed:
+                            video_in = video_input.streams.video[0]
+                            video_out = mixed.add_stream_from_template(video_in)
+                            audio_in = audio_input.streams.audio[0]
+                            rate = audio_in.codec_context.sample_rate
+                            layout = audio_in.codec_context.layout.name
+                            channels = len(audio_in.codec_context.layout.channels)
+                            audio_out = mixed.add_stream("pcm_f32le", rate=rate)
+                            audio_out.layout = layout
+                            resampler = av.AudioResampler(format="flt", layout=layout, rate=rate)
+                            limit = round(float(duration) * rate)
+                            def video_packets():
+                                for packet in video_input.demux(video_in):
+                                    if packet.dts is not None:
+                                        packet.stream = video_out
+                                        yield packet
+                            def audio_packets():
+                                total = 0
+                                for frame in audio_input.decode(audio_in):
+                                    comfy.model_management.throw_exception_if_processing_interrupted()
+                                    for converted in resampler.resample(frame):
+                                        take = min(converted.samples, limit - total)
+                                        if take <= 0:
+                                            break
+                                        samples = converted.to_ndarray()[:, :take * channels] * volume
+                                        processed = av.AudioFrame.from_ndarray(samples, format="flt", layout=layout)
+                                        processed.sample_rate = rate
+                                        processed.pts = total
+                                        processed.time_base = Fraction(1, rate)
+                                        total += take
+                                        yield from audio_out.encode(processed)
+                                    if total >= limit:
+                                        break
+                                yield from audio_out.encode(None)
+                            packets = heapq.merge(video_packets(), audio_packets(), key=lambda packet: (packet.dts or 0) * packet.time_base)
+                            for packet in packets:
+                                comfy.model_management.throw_exception_if_processing_interrupted()
+                                mixed.mux(packet)
+                        output_path.unlink()
+                        output_path = mixed_path
+            except BaseException:
+                mixed_path.unlink(missing_ok=True)
+                raise
+        return InputImpl.VideoFromFile(str(output_path))
+    except BaseException:
+        if output_path is not None:
+            output_path.unlink(missing_ok=True)
+        raise
+    finally:
+        for container in containers:
+            container.close()
+
+
 def _existing_media_reference(upload, source_name, cancelled=None):
     name = str(source_name).replace("\\", "/").rsplit("/", 1)[-1]
     for kind, directory in (("output", folder_paths.get_output_directory()),
@@ -496,14 +731,15 @@ class MediaComparePro(io.ComfyNode):
             inputs=[
                 io.MultiType.Input("before", types=[io.Video, io.Image, io.Audio], optional=True, tooltip="Connect media (video, image, or audio) to use as Before."),
                 io.MultiType.Input("after", types=[io.Video, io.Image, io.Audio], optional=True, tooltip="Connect media (video, image, or audio) to use as After."),
+                io.String.Input("comparison_state", default="{}", optional=True, socketless=True),
             ],
             hidden=[io.Hidden.unique_id, io.Hidden.prompt, io.Hidden.extra_pnginfo],
-            outputs=[],
+            outputs=[io.AnyType.Output(display_name="side by side", tooltip="Outputs an image or video.")],
             is_output_node=True,
         )
 
     @classmethod
-    def execute(cls, before=None, after=None):
+    def execute(cls, before=None, after=None, comparison_state="{}"):
         def kind(value):
             return "image" if isinstance(value, torch.Tensor) else "audio" if isinstance(value, dict) else "video"
         for value in (before, after):
@@ -532,4 +768,29 @@ class MediaComparePro(io.ComfyNode):
             file_settings = _file_generation_settings(source_media_path(entry))
             entry["generation"] = settings + [item for item in file_settings if item["name"] in ("Final resolution", "Frame rate", "Duration", "Sample rate")] if settings else file_settings
             result[f"elvax_compare_pro_{role}_media"] = [entry]
-        return io.NodeOutput(ui=result)
+        output = ExecutionBlocker(None)
+        node_id = str(cls.hidden.unique_id)
+        connected = any(isinstance(value, (list, tuple)) and len(value) == 2 and str(value[0]) == node_id and value[1] == 0
+                        for node in prompt.values() if isinstance(node, dict)
+                        for value in node.get("inputs", {}).values())
+        if connected:
+            state = json.loads(comparison_state or "{}")
+            selected = []
+            for role, value in (("before", before), ("after", after)):
+                entry = state.get(role)
+                if state.get(f"{role}Auto") and value is not None:
+                    selected.append(InputImpl.VideoFromFile(str(source_media_path(result[f"elvax_compare_pro_{role}_media"][0]))) if kind(value) == "video" else value)
+                elif entry:
+                    path = source_media_path(entry)
+                    if path.suffix.lower() in IMAGE_EXTENSIONS:
+                        image = np.asarray(Image.open(path).convert("RGB"), dtype=np.float32) / 255.0
+                        selected.append(torch.from_numpy(image).unsqueeze(0))
+                    elif path.suffix.lower() in VIDEO_EXTENSIONS:
+                        selected.append(InputImpl.VideoFromFile(str(path)))
+                    else:
+                        raise ValueError("The comparison video requires video or image inputs.")
+                else:
+                    selected.append(None)
+            if all(value is not None for value in selected):
+                output = comparison_media(*selected, state, node_id)
+        return io.NodeOutput(output, ui=result)

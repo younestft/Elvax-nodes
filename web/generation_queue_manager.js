@@ -1,5 +1,6 @@
 import { app } from "/scripts/app.js";
-import { api, PromptExecutionError } from "/scripts/api.js";
+import { api } from "/scripts/api.js";
+import { isActiveRoute } from "./reroute_switch.js";
 
 const NODE_TYPE = "ElvaxGenerationQueueManager";
 const POLL_INTERVAL_MS = 2500;
@@ -10,6 +11,8 @@ const QUEUE_DB_STORE = "state";
 const QUEUE_JOBS_STORE = "jobs";
 const QUEUE_STATE_KEY = "paused-queue";
 const nodeViews = new Set();
+const outputNodeTypes = new Set();
+const runningProgress = new Map();
 let pollTimer = null;
 let refreshTimer = null;
 let refreshInProgress = false;
@@ -377,7 +380,7 @@ async function resumeQueue(view, jobKey = null) {
             workflow: { ...job.workflow, extra: { ...job.workflow?.extra, elvaxQueueJobKey: job.key } },
           }, job.options || {});
         } catch (error) {
-          if (error instanceof PromptExecutionError && error.status >= 400 && error.status < 500) {
+          if (error?.status >= 400 && error.status < 500) {
             await changeQueueState((state) => ({ ...state, jobs: state.jobs.map((item) => item.key === job.key ? { ...item, submitting: false } : item) }));
           }
           throw error;
@@ -525,15 +528,26 @@ async function movePausedJob(job, direction) {
 
 function nodeOrder(prompt, extraData) {
   const workflowNodes = extraData?.extra_pnginfo?.workflow?.nodes || [];
-  const ids = workflowNodes.map((node) => String(node.id));
+  const ids = [...workflowNodes].sort((a, b) =>
+    (a.order ?? Infinity) - (b.order ?? Infinity)).map((node) => String(node.id));
   for (const id of Object.keys(prompt || {})) {
     if (!ids.includes(id)) ids.push(id);
   }
   return ids.map((id) => [id, prompt?.[id]]).filter(([, node]) => node);
 }
 
-function findFirstImage(prompt, extraData) {
+function findImages(prompt, extraData) {
+  const connected = new Set();
+  for (const node of Object.values(prompt || {})) {
+    for (const value of Object.values(node.inputs || {})) {
+      if (Array.isArray(value) && value.length === 2 && Number.isInteger(value[1]) && prompt?.[String(value[0])]) {
+        connected.add(String(value[0]));
+      }
+    }
+  }
+  const images = [];
   for (const [id, node] of nodeOrder(prompt, extraData)) {
+    if (!connected.has(id)) continue;
     if (!/load[\w]*image/i.test(node.class_type || "")) continue;
     const workflowNode = (extraData?.extra_pnginfo?.workflow?.nodes || [])
       .find((candidate) => String(candidate.id) === id);
@@ -555,43 +569,72 @@ function findFirstImage(prompt, extraData) {
       subfolder = pathParts.slice(0, -1).join("/");
       filename = pathParts[pathParts.length - 1];
     }
-    return {
+    images.push({
       filename,
       type: (match?.[2] || type).toLowerCase(),
       subfolder,
-    };
+    });
   }
-  return null;
+  return images;
 }
 
-function resolveText(value, prompt, seen = new Set()) {
-  if (typeof value === "string") return value.trim() || null;
-  if (!Array.isArray(value) || value.length < 2) return null;
-
-  const sourceId = String(value[0]);
-  if (seen.has(sourceId)) return null;
-  const source = prompt?.[sourceId];
-  if (!source) return null;
-
-  const nextSeen = new Set(seen).add(sourceId);
-  const sourceInputs = source.inputs || {};
-  for (const key of ["text", "prompt", "positive", "string", "value", "source"]) {
-    const text = resolveText(sourceInputs[key], prompt, nextSeen);
-    if (text) return text;
-  }
-  return null;
-}
-
-function findFirstPrompt(prompt, extraData) {
-  for (const [, node] of nodeOrder(prompt, extraData)) {
-    if (!/(cliptextencode|text.*multiline|prompt)/i.test(node.class_type || "")) continue;
-    const inputs = node.inputs || {};
-    for (const key of ["text", "prompt", "positive", "string", "value", "source"]) {
-      const text = resolveText(inputs[key], prompt);
-      if (text) return text;
+function usedPromptNodes(prompt) {
+  // Prompt editors are output nodes so their UI can run independently. They
+  // are not evidence that their text was selected for generation.
+  const roots = Object.keys(prompt || {}).filter(id => outputNodeTypes.has(prompt[id].class_type) &&
+    prompt[id].class_type !== "ElvaxPromptEditPreview");
+  const used = new Set();
+  const pending = [...roots];
+  while (pending.length) {
+    const id = String(pending.pop());
+    if (used.has(id) || !prompt[id]) continue;
+    used.add(id);
+    const node = prompt[id];
+    for (const [key, value] of Object.entries(node.inputs || {})) {
+      if (node.class_type === "ElvaxSwitch" && Number.isInteger(node.inputs.active_input) &&
+          /^input_\d+$/.test(key) && key !== `input_${node.inputs.active_input}`) continue;
+      if (Array.isArray(value) && value.length === 2 && Number.isInteger(value[1]) &&
+          prompt[String(value[0])] && isActiveRoute(prompt, value)) {
+        pending.push(String(value[0]));
+      }
     }
   }
-  return null;
+  return used;
+}
+
+function findPrompts(prompt, extraData) {
+  const used = usedPromptNodes(prompt);
+  const workflowNodes = extraData?.extra_pnginfo?.workflow?.nodes || [];
+  const prompts = [];
+  const collected = new Set();
+  const textKeys = ["text", "text_g", "text_l", "prompt", "system_prompt", "user_prompt", "positive", "negative", "string", "value", "source"];
+  const collect = (id, key, seen = new Set()) => {
+    if (!used.has(id) || seen.has(id)) return;
+    const node = prompt[id];
+    const value = node?.inputs?.[key];
+    if (Array.isArray(value) && value.length === 2) {
+      const sourceId = String(value[0]);
+      const source = prompt[sourceId];
+      const keys = source?.class_type === "ElvaxSwitch" && Number.isInteger(source.inputs?.active_input)
+        ? [`input_${source.inputs.active_input}`] : textKeys;
+      for (const sourceKey of keys) collect(sourceId, sourceKey, new Set(seen).add(id));
+      return;
+    }
+    if (typeof value !== "string" || !value.trim() || collected.has(`${id}:${key}`)) return;
+    collected.add(`${id}:${key}`);
+    const workflowNode = workflowNodes.find(candidate => String(candidate.id) === id);
+    const title = workflowNode?.title || node._meta?.title || node.class_type || `Node ${id}`;
+    prompts.push({ title, field: key.replaceAll("_", " "), text: value.trim() });
+  };
+  for (const [id, node] of nodeOrder(prompt, extraData)) {
+    if (!used.has(id)) continue;
+    const textNode = /(cliptextencode|text.*multiline|prompt)/i.test(node.class_type || "");
+    for (const key of Object.keys(node.inputs || {})) {
+      if (/(^|_)(prompt|positive|negative)(_|$)/i.test(key) ||
+          (textNode && /^(text|text_g|text_l|string|value|source)$/.test(key))) collect(id, key);
+    }
+  }
+  return prompts;
 }
 
 function queueItem(tuple, state) {
@@ -652,19 +695,54 @@ function addStyles() {
     .elvax-generation-queue button[data-action]:disabled { opacity: .3; cursor: not-allowed; }
     .elvax-generation-queue__list { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
     .elvax-generation-queue__item { margin: 0 0 8px; padding: 10px; border: 1px solid #ffffff0d; border-radius: 9px; background: #202020; }
-    .elvax-generation-queue__item--running { margin: 4px 0; padding: 8px; border: 1px solid #37624a; border-left: 3px solid #55bd7b; border-radius: 6px; background: linear-gradient(100deg, rgba(38, 98, 62, .24), rgba(38, 98, 62, .08)); }
+    .elvax-generation-queue__item--compact { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 8px; padding: 6px; margin-bottom: 6px; }
+    .elvax-generation-queue__item--compact .elvax-generation-queue__item-header { display: grid; grid-template-columns: repeat(2, 26px); align-items: center; gap: 4px; margin: 0; }
+    .elvax-generation-queue__item--compact .elvax-generation-queue__item-actions { display: contents; }
+    .elvax-generation-queue__item--compact button[data-action] { width: 26px; height: 26px; padding: 5px; margin-left: 0; }
+    .elvax-generation-queue__index { display: flex; flex: 0 0 auto; min-width: 18px; flex-direction: column; align-items: center; gap: 3px; }
+    .elvax-generation-queue__index .elvax-generation-queue__state { font-size: 9px; }
+    .elvax-generation-queue__item--compact .elvax-generation-queue__progress { grid-column: 1 / -1; margin-top: 5px; }
+    .elvax-generation-queue__item--compact .elvax-generation-queue__progress-track { height: 4px; }
+    .elvax-generation-queue__item--running { margin: 4px 0; padding: 6px; border: 1px solid #37624a; border-left: 3px solid #55bd7b; border-radius: 6px; background: linear-gradient(100deg, rgba(38, 98, 62, .24), rgba(38, 98, 62, .08)); }
     .elvax-generation-queue__item-header { display: flex; align-items: center; gap: 7px; margin-bottom: 7px; }
+    .elvax-generation-queue__progress { margin-top: 10px; }
+    .elvax-generation-queue__progress-label { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; color: #b2c9b9; font-size: 10px; }
+    .elvax-generation-queue__progress-label span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .elvax-generation-queue__progress-track { height: 5px; overflow: hidden; border-radius: 4px; background: #ffffff12; }
+    .elvax-generation-queue__progress-fill { height: 100%; width: 0; border-radius: inherit; background: #69c48a; transition: width .15s ease; }
+    .elvax-generation-queue__progress--pending .elvax-generation-queue__progress-fill { width: 30%; animation: elvax-queue-progress 1.4s ease-in-out infinite alternate; }
+    @keyframes elvax-queue-progress { from { transform: translateX(0); } to { transform: translateX(233%); } }
+    @media (prefers-reduced-motion: reduce) { .elvax-generation-queue__progress-fill { transition: none; animation: none !important; } }
     .elvax-generation-queue__state-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #999; }
     .elvax-generation-queue__state-dot--running { background: #70e59a; box-shadow: 0 0 7px rgba(112, 229, 154, .65); }
     .elvax-generation-queue__state--running { color: #8ce9aa; font-weight: 600; }
     .elvax-generation-queue__number { font-weight: 600; }
     .elvax-generation-queue__item-actions { display: flex; gap: 4px; margin-left: auto; }
     .elvax-generation-queue__cancel { margin-left: auto; }
-    .elvax-generation-queue__body { display: grid; grid-template-columns: 68px minmax(0, 1fr); gap: 8px; }
-    .elvax-generation-queue__thumb { display: grid; width: 68px; height: 60px; place-items: center; overflow: hidden; border-radius: 4px; color: #aaa; background: #181818; font-size: 10px; text-align: center; }
+    .elvax-generation-queue__body { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .elvax-generation-queue__images { display: flex; flex: 1 1 auto; gap: 6px; min-width: 0; overflow-x: auto; padding-bottom: 3px; }
+    .elvax-generation-queue__prompt-button { flex: 0 0 auto; padding: 7px 10px; border: 1px solid #ffffff20; border-radius: 6px; background: #2b2b2b; color: #ddd; cursor: pointer; }
+    .elvax-generation-queue__body > .elvax-generation-queue__prompt-button { height: 26px; box-sizing: border-box; padding: 0 7px; border-color: #ffffff12; border-radius: 6px; background: #2b2b2b; color: #c4c4c4; font: 11px/1 sans-serif; transition: background .15s, border-color .15s; }
+    .elvax-generation-queue__body > .elvax-generation-queue__prompt-button:hover:not(:disabled) { background: #ffffff12; border-color: currentColor; }
+    .elvax-generation-queue__prompt-button:hover:not(:disabled) { background: #383838; }
+    .elvax-generation-queue__prompt-button:disabled { opacity: .4; cursor: default; }
+    .elvax-generation-queue__dialog { width: min(680px, calc(100vw - 32px)); max-height: min(75vh, 700px); position: fixed; margin: 0; overflow: hidden; box-sizing: border-box; padding: 18px; border: 1px solid #555; border-radius: 10px; background: #252525; color: #eee; font: 14px/1.5 sans-serif; box-shadow: 0 12px 40px #0008; }
+    .elvax-generation-queue__dialog[open] { display: flex; flex-direction: column; }
+    .elvax-generation-queue__dialog::backdrop { background: #0006; }
+    .elvax-generation-queue__dialog-header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .elvax-generation-queue__dialog-header h2 { margin: 0; font-size: 16px; }
+    .elvax-generation-queue__dialog-prompts { flex: 1 1 auto; min-height: 0; max-height: 55vh; overflow-y: auto; overflow-x: hidden; }
+    .elvax-generation-queue__dialog-section + .elvax-generation-queue__dialog-section { margin-top: 16px; padding-top: 16px; border-top: 1px solid #ffffff24; }
+    .elvax-generation-queue__dialog-section h3 { margin: 0 0 8px; color: #b8d2e3; font-size: 12px; font-weight: 600; }
+    .elvax-generation-queue__dialog-text { max-height: none; overflow: visible; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; user-select: text; }
+    .elvax-generation-queue__thumb { display: grid; flex: 0 0 68px; width: 68px; height: 60px; place-items: center; overflow: hidden; border-radius: 4px; color: #aaa; background: #181818; font-size: 10px; text-align: center; }
+    button.elvax-generation-queue__thumb { padding: 0; border: 1px solid transparent; cursor: zoom-in; }
+    button.elvax-generation-queue__thumb:hover, button.elvax-generation-queue__thumb:focus-visible { border-color: #9eb9cc; outline: none; }
+    button.elvax-generation-queue__thumb:disabled { cursor: default; }
+    .elvax-generation-queue__dialog--image { width: fit-content; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); margin: auto; padding: 12px; }
+    .elvax-generation-queue__dialog--image .elvax-generation-queue__dialog-header h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .elvax-generation-queue__full-image { display: block; flex: 0 1 auto; min-height: 0; max-width: calc(100vw - 58px); max-height: calc(100vh - 110px); width: auto; height: auto; object-fit: contain; align-self: center; }
     .elvax-generation-queue__thumb img { width: 100%; height: 100%; object-fit: contain; }
-    .elvax-generation-queue__label { margin: 0 0 2px; color: var(--descrip-text, #aaa); font-size: 9px; letter-spacing: .04em; text-transform: uppercase; }
-    .elvax-generation-queue__prompt { display: -webkit-box; overflow: hidden; color: var(--fg-color, #ddd); -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow-wrap: anywhere; }
     .elvax-generation-queue__empty, .elvax-generation-queue__error { padding: 14px 4px; color: var(--descrip-text, #aaa); }
     .elvax-generation-queue__error { flex: 0 0 auto; max-height: 42px; overflow: auto; color: #ffaaaa; }
   `;
@@ -672,10 +750,19 @@ function addStyles() {
 }
 
 function createImageThumbnail(image) {
-  const container = el("div", "elvax-generation-queue__thumb", "No image");
+  const container = el(image ? "button" : "div", "elvax-generation-queue__thumb", "No image");
   if (!image) return container;
 
   container.textContent = "";
+  container.type = "button";
+  container.setAttribute("aria-label", `View full image: ${image.filename}`);
+  container.setAttribute("aria-haspopup", "dialog");
+  container.addEventListener("pointerdown", event => event.stopPropagation());
+  container.addEventListener("click", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    showImage(image, thumbnail.src);
+  });
   const thumbnail = document.createElement("img");
   const query = new URLSearchParams({
     filename: image.filename,
@@ -684,12 +771,144 @@ function createImageThumbnail(image) {
   });
   thumbnail.src = api.apiURL(`/view?${query.toString()}`);
   thumbnail.alt = image.filename;
+  thumbnail.loading = "lazy";
+  container.title = image.filename;
   thumbnail.onerror = () => {
     container.textContent = "Image unavailable";
+    container.disabled = true;
   };
   container.append(thumbnail);
   return container;
 }
+
+function showImage(image, source) {
+  document.querySelector("dialog.elvax-generation-queue__dialog--image")?.close();
+  const dialog = el("dialog", "elvax-generation-queue__dialog elvax-generation-queue__dialog--image");
+  dialog.setAttribute("aria-label", `Full image: ${image.filename}`);
+  const header = el("div", "elvax-generation-queue__dialog-header");
+  const title = el("h2", "", image.filename);
+  title.title = image.filename;
+  const close = el("button", "elvax-generation-queue__prompt-button", "Close");
+  close.type = "button";
+  close.addEventListener("click", () => dialog.close());
+  header.append(title, close);
+  const fullImage = el("img", "elvax-generation-queue__full-image");
+  fullImage.alt = image.filename;
+  fullImage.src = source;
+  fullImage.onerror = () => {
+    fullImage.replaceWith(el("p", "", "Image unavailable"));
+  };
+  dialog.append(header, fullImage);
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  dialog.addEventListener("click", event => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function showPrompt(prompts, order, anchor) {
+  document.querySelector("dialog.elvax-generation-queue__dialog")?.close();
+  const dialog = el("dialog", "elvax-generation-queue__dialog");
+  const header = el("div", "elvax-generation-queue__dialog-header");
+  const title = el("h2", "", `Prompts - Job #${order}`);
+  title.id = "elvax-queue-prompt-title";
+  dialog.setAttribute("aria-labelledby", title.id);
+  const close = el("button", "elvax-generation-queue__prompt-button", "Close");
+  close.type = "button";
+  close.addEventListener("click", () => dialog.close());
+  header.append(title, close);
+  const content = el("div", "elvax-generation-queue__dialog-prompts");
+  prompts.forEach((prompt, index) => {
+    const section = el("section", "elvax-generation-queue__dialog-section");
+    section.append(el("h3", "", `${index + 1}. ${prompt.title} - ${prompt.field}`),
+      el("pre", "elvax-generation-queue__dialog-text", prompt.text));
+    content.append(section);
+  });
+  dialog.append(header, content);
+  const position = () => {
+    if (!anchor.isConnected) { dialog.close(); return; }
+    const rect = anchor.getBoundingClientRect();
+    const gap = 8;
+    const rightSpace = window.innerWidth - rect.right - gap * 2;
+    const leftSpace = rect.left - gap * 2;
+    const sideSpace = Math.max(rightSpace, leftSpace);
+    dialog.style.width = `${Math.min(680, window.innerWidth - gap * 2,
+      sideSpace >= 320 ? sideSpace : window.innerWidth)}px`;
+    const box = dialog.getBoundingClientRect();
+    const left = rightSpace >= box.width ? rect.right + gap :
+      leftSpace >= box.width ? rect.left - gap - box.width : rect.left;
+    const top = sideSpace >= 320 ? rect.top : rect.bottom + gap;
+    dialog.style.left = `${Math.max(gap, Math.min(left, window.innerWidth - box.width - gap))}px`;
+    dialog.style.top = `${Math.max(gap, Math.min(top, window.innerHeight - box.height - gap))}px`;
+  };
+  window.addEventListener("resize", position);
+  dialog.addEventListener("close", () => {
+    window.removeEventListener("resize", position);
+    dialog.remove();
+  }, { once: true });
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+  position();
+}
+
+function updateRunningProgress(row, promptId) {
+  const progress = row.querySelector(".elvax-generation-queue__progress");
+  if (!progress) return;
+  const current = runningProgress.get(promptId);
+  const fraction = Number.isFinite(current?.value) && Number.isFinite(current?.max) && current.max > 0
+    ? Math.max(0, Math.min(1, current.value / current.max)) : null;
+  progress.classList.toggle("elvax-generation-queue__progress--pending", fraction === null);
+  progress.querySelector("[data-progress-label]").textContent = current?.label && current.label !== "Running"
+    ? `Running: ${current.label}` : "Running:";
+  progress.querySelector("[data-progress-value]").textContent = fraction === null ? "" : `${Math.round(fraction * 100)}%`;
+  const track = progress.querySelector('[role="progressbar"]');
+  track.setAttribute("aria-label", current?.label || "Current operation progress");
+  if (fraction === null) track.removeAttribute("aria-valuenow");
+  else track.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+  progress.querySelector(".elvax-generation-queue__progress-fill").style.width = fraction === null ? "" : `${fraction * 100}%`;
+}
+
+function onRunningProgress(event) {
+  const data = event.detail || {};
+  const promptId = data.prompt_id;
+  if (!promptId) return;
+  if (["execution_success", "execution_error", "execution_interrupted"].includes(event.type)) {
+    runningProgress.delete(promptId);
+    onStatus();
+    return;
+  }
+  let current = runningProgress.get(promptId) || {};
+  let nodeId = data.node;
+  if (event.type === "progress_state") {
+    const active = Object.values(data.nodes || {}).filter(node => node.state === "running");
+    const node = active.filter(node => node.max > 1).at(-1) || active.at(-1);
+    current = node ? { node: node.node_id, value: node.value, max: node.max } : {};
+    nodeId = node?.display_node_id || node?.node_id;
+  } else if (event.type === "progress") {
+    current = { ...current, node: nodeId ?? current.node, value: data.value, max: data.max };
+  } else {
+    current = { node: nodeId };
+  }
+  const job = serverQueueItems.find(item => item.promptId === promptId);
+  const node = job?.prompt?.[String(nodeId ?? current.node)];
+  current.label = node?._meta?.title || node?.class_type || "Running";
+  runningProgress.set(promptId, current);
+  for (const view of nodeViews) {
+    for (const row of view.running.children) {
+      if (row.dataset.promptId === promptId) updateRunningProgress(row, promptId);
+    }
+  }
+}
+
+const progressEvents = ["executing", "progress", "progress_state", "execution_start", "execution_success", "execution_error", "execution_interrupted"];
 
 function createItem(item, view, order) {
   const isRunning = item.state === "Running";
@@ -697,10 +916,10 @@ function createItem(item, view, order) {
   const header = el("div", "elvax-generation-queue__item-header");
   const dot = el("span", `elvax-generation-queue__state-dot${isRunning ? " elvax-generation-queue__state-dot--running" : ""}`);
   dot.setAttribute("aria-hidden", "true");
-  header.append(dot, el("span", "elvax-generation-queue__number", `#${order}`),
-    el("span", `elvax-generation-queue__state${isRunning ? " elvax-generation-queue__state--running" : ""}`, item.state));
+  header.append(dot, el("span", "elvax-generation-queue__number", `#${order}`));
 
   const isPaused = item.state === "Paused";
+  if (isPaused) header.append(el("span", "elvax-generation-queue__state", "Paused"));
   if (isPaused) {
     const actions = el("div", "elvax-generation-queue__item-actions");
     for (const [direction, label, title] of [[-1, "↑", "Move job up"], [1, "↓", "Move job down"]]) {
@@ -841,14 +1060,46 @@ function createItem(item, view, order) {
   header.append(cancel);
 
   const body = el("div", "elvax-generation-queue__body");
-  const image = findFirstImage(item.prompt, item.extraData);
-  const details = document.createElement("div");
-  const promptLabel = el("div", "elvax-generation-queue__label", "First prompt");
-  const prompt = findFirstPrompt(item.prompt, item.extraData);
-  const promptText = el("div", "elvax-generation-queue__prompt", prompt || "Prompt unavailable");
-  details.append(promptLabel, promptText);
-  body.append(createImageThumbnail(image), details);
-  row.append(header, body);
+  const images = findImages(item.prompt, item.extraData);
+  const strip = el("div", "elvax-generation-queue__images");
+  strip.setAttribute("aria-label", "Workflow input images in loading order");
+  if (images.length) images.forEach((image) => strip.append(createImageThumbnail(image)));
+  else strip.append(createImageThumbnail(null));
+  const prompts = findPrompts(item.prompt, item.extraData);
+  const promptButton = el("button", "elvax-generation-queue__prompt-button", "Prompt");
+  promptButton.type = "button";
+  promptButton.disabled = !prompts.length;
+  promptButton.title = prompts.length ? "Show this run's prompts" : "Prompts unavailable";
+  promptButton.addEventListener("pointerdown", (event) => event.stopPropagation());
+  promptButton.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (prompts.length) showPrompt(prompts, order, promptButton);
+  });
+  const index = el("div", "elvax-generation-queue__index");
+  index.append(header.querySelector(".elvax-generation-queue__number"));
+  const state = header.querySelector(".elvax-generation-queue__state");
+  if (state) index.append(state);
+  dot.remove();
+  body.append(index, strip, promptButton);
+  row.classList.add("elvax-generation-queue__item--compact");
+  row.append(body, header);
+  if (isRunning) {
+    row.dataset.promptId = item.promptId;
+    const progress = el("div", "elvax-generation-queue__progress");
+    const label = el("div", "elvax-generation-queue__progress-label");
+    const name = el("span"); name.dataset.progressLabel = "";
+    const value = el("span"); value.dataset.progressValue = "";
+    label.append(name, value);
+    const track = el("div", "elvax-generation-queue__progress-track");
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", "100");
+    track.append(el("div", "elvax-generation-queue__progress-fill"));
+    progress.append(label, track);
+    row.append(progress);
+    updateRunningProgress(row, item.promptId);
+  }
   return row;
 }
 
@@ -917,7 +1168,8 @@ async function refreshQueue() {
 }
 
 function renderQueueViews() {
-  const workflowId = app.graph.id;
+  const workflowId = app.graph?.id;
+  if (!workflowId) return;
   const items = [
     ...workflowQueueItems(workflowId),
     ...workflowJobs(workflowId).map((job) => ({
@@ -959,6 +1211,7 @@ function startPolling() {
   addStyles();
   onVisibilityChange();
   api.addEventListener("status", onStatus);
+  for (const event of progressEvents) api.addEventListener(event, onRunningProgress);
   document.addEventListener("visibilitychange", onVisibilityChange);
   document.addEventListener("wheel", onQueueWheel, { capture: true, passive: false });
 }
@@ -971,6 +1224,8 @@ function stopPolling() {
   pollingStarted = false;
   serverQueueItems = [];
   api.removeEventListener("status", onStatus);
+  for (const event of progressEvents) api.removeEventListener(event, onRunningProgress);
+  runningProgress.clear();
   document.removeEventListener("visibilitychange", onVisibilityChange);
   document.removeEventListener("wheel", onQueueWheel, true);
 }
@@ -1094,6 +1349,7 @@ function installNode(node) {
 app.registerExtension({
   name: "elvax.generation-queue-manager",
   async beforeRegisterNodeDef(nodeType, nodeData) {
+    if (nodeData.output_node) outputNodeTypes.add(nodeData.name);
     if (nodeData.name !== NODE_TYPE) return;
     const originalCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function (...args) {

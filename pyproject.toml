@@ -1,6 +1,6 @@
 [project]
 name = "elvax-nodes"
-version = "1.0.8"
+version = "1.0.9"
 description = """Convenience nodes for ComfyUI!
 
 - LLM TURBO: Run local LLMs faster, directly in ComfyUI
