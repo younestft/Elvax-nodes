@@ -541,12 +541,13 @@ async function movePausedJob(job, direction) {
   await changeQueueState((state) => {
     const ownJobs = state.jobs.filter((item) => item.workflow?.id === job.workflow?.id);
     const ownIndex = ownJobs.findIndex((item) => item.key === job.key);
-    const target = ownJobs[ownIndex + direction];
-    if (ownIndex < 0 || !target) return state;
-    const current = state.jobs.findIndex((candidate) => candidate.key === job.key);
-    const nextIndex = state.jobs.indexOf(target);
-    const jobs = state.jobs.slice();
-    [jobs[current], jobs[nextIndex]] = [jobs[nextIndex], jobs[current]];
+    const targetIndex = direction === "top" ? 0 : ownIndex + direction;
+    if (ownIndex < 0 || targetIndex < 0 || targetIndex >= ownJobs.length || targetIndex === ownIndex) return state;
+    const reordered = ownJobs.slice();
+    const [moved] = reordered.splice(ownIndex, 1);
+    reordered.splice(targetIndex, 0, moved);
+    let index = 0;
+    const jobs = state.jobs.map(item => item.workflow?.id === job.workflow?.id ? reordered[index++] : item);
     return { ...state, jobs };
   });
 }
@@ -684,6 +685,7 @@ function actionIcon(button, name, title) {
     pause: '<rect x="7" y="5" width="3" height="14" rx=".8" fill="currentColor" stroke="none"/><rect x="14" y="5" width="3" height="14" rx=".8" fill="currentColor" stroke="none"/>',
     play: '<path d="m8 5 11 7-11 7Z"/>',
     stop: '<rect x="5" y="5" width="14" height="14" rx=".8" fill="currentColor" stroke="none"/>',
+    top: '<path d="m7 11 5-5 5 5m-10 6 5-5 5 5"/>',
     up: '<path d="m7 14 5-5 5 5"/>',
     down: '<path d="m7 10 5 5 5-5"/>',
     remove: '<path d="m18 6-12 12M6 6l12 12"/>',
@@ -722,6 +724,7 @@ function addStyles() {
     .elvax-generation-queue__item { margin: 0 0 8px; padding: 10px; border: 1px solid #ffffff0d; border-radius: 9px; background: #202020; }
     .elvax-generation-queue__item--compact { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 8px; padding: 6px; margin-bottom: 6px; }
     .elvax-generation-queue__item--compact .elvax-generation-queue__item-header { display: grid; grid-template-columns: repeat(2, 26px); align-items: center; gap: 4px; margin: 0; }
+    .elvax-generation-queue__item--paused .elvax-generation-queue__item-header { grid-template-columns: repeat(3, 26px); }
     .elvax-generation-queue__item--compact .elvax-generation-queue__item-actions { display: contents; }
     .elvax-generation-queue__item--compact button[data-action] { width: 26px; height: 26px; padding: 5px; margin-left: 0; }
     .elvax-generation-queue__index { display: flex; flex: 0 0 auto; min-width: 18px; flex-direction: column; align-items: center; gap: 3px; }
@@ -944,19 +947,22 @@ function createItem(item, view, order) {
   header.append(dot, el("span", "elvax-generation-queue__number", `#${order}`));
 
   const isPaused = item.state === "Paused";
-  if (isPaused) header.append(el("span", "elvax-generation-queue__state", "Paused"));
+  if (isPaused) {
+    row.classList.add("elvax-generation-queue__item--paused");
+    header.append(el("span", "elvax-generation-queue__state", "Paused"));
+  }
   if (isPaused) {
     const actions = el("div", "elvax-generation-queue__item-actions");
-    for (const [direction, label, title] of [[-1, "↑", "Move job up"], [1, "↓", "Move job down"]]) {
-      const button = el("button", "elvax-generation-queue__reorder", label);
-      actionIcon(button, direction < 0 ? "up" : "down", title);
+    for (const [direction, icon, title] of [["top", "top", "Move job to top"], [-1, "up", "Move job up"], [1, "down", "Move job down"]]) {
+      const button = el("button", "elvax-generation-queue__reorder");
+      actionIcon(button, icon, title);
       button.type = "button";
       button.title = title;
       button.setAttribute("aria-label", `${title}, #${order}`);
       button.dataset.reorderJob = item.job.key;
       const workflowId = item.job.workflow?.id;
       const queuedCount = workflowQueueItems(workflowId).length;
-      button.dataset.atLimit = String(direction < 0 ? order === queuedCount + 1 : order === queuedCount + workflowJobs(workflowId).length);
+      button.dataset.atLimit = String(direction === "top" || direction < 0 ? order === queuedCount + 1 : order === queuedCount + workflowJobs(workflowId).length);
       button.disabled = queueActionInProgress || button.dataset.atLimit === "true";
       button.addEventListener("pointerdown", (event) => event.stopPropagation());
       button.addEventListener("click", async (event) => {
